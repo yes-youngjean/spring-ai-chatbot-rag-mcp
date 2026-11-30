@@ -9,6 +9,7 @@ Spring AI를 활용해 기존 Spring 서비스에 **챗봇 → RAG → MCP**를 
   - [x] `ChatResponse`로 메타데이터 포함 응답 받기
   - [x] `stream()`으로 스트리밍 응답 받기
   - [x] Advisors로 대화 메모리·로깅을 추가한 CLI 챗봇
+  - [x] `conversationId`별 대화 메모리를 적용한 스트리밍 `ChatService`
 - [ ] **RAG**: 문서 기반 검색 증강 생성
 - [ ] **MCP**: Model Context Protocol 연동
 
@@ -294,3 +295,107 @@ new Prompt(List.of(
   - `Instruct`: 대화·지시 수행에 맞게 튜닝된 버전
   - `GGUF`: 로컬 실행용으로 경량화(양자화)된 모델 파일 형식
 - 작은 모델이라 답변 품질은 OpenAI 모델보다 낮지만, Advisor·메모리 동작 확인 같은 구조 실습에는 충분함
+
+## ChatService: 대화 메모리를 적용한 스트리밍 서비스
+
+CLI 챗봇에서 실습한 Advisor·메모리 구조를 **서비스 계층**으로 옮겨, 여러 사용자가 각자의 대화를 이어갈 수 있는 스트리밍 챗봇을 만든다.
+
+```java
+@Service
+public class ChatService {
+
+    private final ChatClient chatClient;
+
+    public ChatService(ChatClient.Builder chatClientBuilder, Advisor[] advisor) {
+        this.chatClient = chatClientBuilder.defaultAdvisors(advisor).build();
+    }
+
+    public Flux<String> stream(Prompt prompt, String conversationId) {
+        return prepareRequest(prompt, conversationId)
+                .stream()
+                .content();
+    }
+
+    private ChatClient.ChatClientRequestSpec prepareRequest(Prompt prompt, String conversationId) {
+        return chatClient
+                .prompt(prompt)
+                .advisors(advisorSpec -> advisorSpec.param(ChatMemory.CONVERSATION_ID, conversationId));
+    }
+}
+```
+
+### 왜 대화 메모리가 필요한가?
+
+LLM API는 상태가 없어서(stateless) 요청할 때마다 처음 만나는 사람처럼 반응한다.
+
+```
+USER: 내 이름은 영진이야
+AI:   안녕하세요, 영진님!
+USER: 내 이름이 뭐야?
+AI:   모르겠어요.   ← 이전 대화를 기억하지 못함
+```
+
+기억하는 것처럼 보이게 하려면 **이전 대화를 매번 프롬프트에 함께 보내야** 하며, 이 작업을 Advisor(`MessageChatMemoryAdvisor`)가 대신 처리한다.
+
+### 1. 생성자: Advisor 빈 일괄 등록
+
+```java
+public ChatService(ChatClient.Builder chatClientBuilder, Advisor[] advisor) {
+    this.chatClient = chatClientBuilder.defaultAdvisors(advisor).build();
+}
+```
+
+- `Advisor[]`로 주입받으면 스프링 컨테이너에 등록된 **모든 `Advisor` 빈**이 배열로 들어옴
+- `defaultAdvisors()`로 등록했기 때문에 이 `ChatClient`의 모든 요청이 자동으로 Advisor를 거침
+- Advisor 빈은 별도 설정 클래스에서 등록
+
+```java
+@Bean
+public Advisor chatMemoryAdvisor(ChatMemory chatMemory) {
+    return MessageChatMemoryAdvisor.builder(chatMemory).build();
+}
+```
+
+- Advisor를 추가하고 싶으면 빈만 하나 더 등록하면 되고, `ChatService` 코드는 수정할 필요 없음
+- 실행 순서는 배열 순서가 아니라 각 Advisor의 `getOrder()` 값으로 결정됨
+
+### 2. prepareRequest: 요청마다 대화방 번호 지정
+
+```java
+.advisors(advisorSpec -> advisorSpec.param(ChatMemory.CONVERSATION_ID, conversationId))
+```
+
+- 여러 사용자가 동시에 대화하면 **누구의 대화 기록을 꺼낼지** 구분해야 함
+- 요청마다 `conversationId`를 Advisor 파라미터로 넘겨, 해당 대화의 기록만 조회·저장하도록 함
+  - `conversationId = "user-1"` → user-1의 기록만 꺼냄
+  - `conversationId = "user-2"` → user-2의 기록만 꺼냄
+- 메신저에서 채팅방마다 대화 내용이 따로 저장되는 것과 같은 개념
+
+### 3. stream: 메모리 + 스트리밍
+
+```java
+return prepareRequest(prompt, conversationId).stream().content();
+```
+
+- 앞에서 실습한 스트리밍 방식(`Flux<String>`)으로 응답
+- 요청 준비 과정(`prepareRequest`)을 별도 메서드로 분리
+  - 나중에 `call()` 버전을 추가해도 같은 준비 과정(메모리 설정)을 재사용 가능
+
+### 전체 흐름
+
+```
+1. stream(prompt, "user-1") 호출
+2. Advisor(before): "user-1"의 이전 대화를 ChatMemory에서 조회
+3. [이전 대화 + 새 질문]을 합쳐 LLM에 전송
+4. LLM 응답이 스트리밍으로 전달됨
+5. Advisor(after): 이번 질문과 답변을 "user-1" 기록에 저장
+```
+
+### CLI 챗봇과의 차이
+
+| 구분 | CLI 챗봇 | ChatService |
+| --- | --- | --- |
+| 사용 환경 | 터미널 (사용자 1명) | 웹 서비스 (여러 사용자) |
+| `conversationId` | 실행 시 `UUID`로 한 번 생성해 고정 | 호출하는 쪽에서 요청마다 전달 |
+| Advisor 등록 | `ChatClient` 빈에 직접 나열 | 등록된 `Advisor` 빈을 배열로 일괄 주입 |
+| 응답 방식 | `call()` | `stream()` |
