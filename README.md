@@ -8,6 +8,7 @@ Spring AI를 활용해 기존 Spring 서비스에 **챗봇 → RAG → MCP**를 
   - [x] `content()`로 텍스트 응답 받기
   - [x] `ChatResponse`로 메타데이터 포함 응답 받기
   - [x] `stream()`으로 스트리밍 응답 받기
+  - [x] Advisors로 대화 메모리·로깅을 추가한 CLI 챗봇
 - [ ] **RAG**: 문서 기반 검색 증강 생성
 - [ ] **MCP**: Model Context Protocol 연동
 
@@ -146,3 +147,150 @@ public Flux<String> stream(String userPrompt) {
 
 - **stream()**: 사용자가 답변을 기다리는 채팅 화면
 - **call()**: 완성된 결과가 있어야 다음 단계로 넘어갈 수 있는 작업 (JSON 파싱, DB 저장 등)
+
+## CLI 챗봇: Advisors로 메모리·로깅 추가하기
+
+터미널에서 대화하는 챗봇에 **Advisors**를 붙여 이전 대화를 기억하고, 모델에 전달되는 요청·응답을 로그로 확인한다.
+
+### 전체 구조
+
+```
+CLI Chatbot → Advisors (Chat Memory, Simple Logger) → Prompts → Chat Model → Ollama (Qwen)
+```
+
+| 구성 요소 | 역할 |
+| --- | --- |
+| CLI Chatbot | 터미널에서 사용자 입력을 받아 `ChatClient`로 전달 |
+| Advisors | 모델 호출 전후에 요청·응답을 가로채 가공하는 중간 처리 계층 |
+| Chat Memory | 이전 대화를 저장하고 다음 요청 프롬프트에 붙여 줌 |
+| Simple Logger | 모델에 전달되는 요청과 응답을 로그로 출력 |
+| Prompts | 모델에 전달되는 최종 메시지 묶음 (System / User / Assistant 메시지) |
+| Chat Model | 실제 LLM API를 호출하는 인터페이스 (`ChatModel`) |
+| Ollama + Qwen | 로컬에서 실행되는 LLM 서버와 모델 |
+
+### 1. CLI Chatbot
+
+```java
+@Bean
+CommandLineRunner cli(ChatClient chatClient) {
+    return args -> {
+        Scanner scanner = new Scanner(System.in);
+        String conversationId = UUID.randomUUID().toString();   // 대화 세션 구분용 ID
+
+        while (true) {
+            System.out.print("\nUSER: ");
+            String input = scanner.nextLine();
+            if ("exit".equalsIgnoreCase(input)) break;
+
+            String answer = chatClient.prompt()
+                    .user(input)
+                    .advisors(a -> a.param(ChatMemory.CONVERSATION_ID, conversationId))
+                    .call()
+                    .content();
+
+            System.out.println("ASSISTANT: " + answer);
+        }
+    };
+}
+```
+
+- `CommandLineRunner`: 애플리케이션 시작 후 실행되는 코드로, 웹 서버 없이 터미널에서 바로 대화 가능
+- `conversationId`: 메모리에서 **어떤 대화의 히스토리인지** 구분하는 키
+  - 같은 ID로 요청하면 이전 대화가 이어지고, ID가 바뀌면 새 대화로 취급됨
+
+### 2. Advisors
+
+```java
+@Bean
+ChatClient chatClient(ChatClient.Builder builder, ChatMemory chatMemory) {
+    return builder
+            .defaultAdvisors(
+                    MessageChatMemoryAdvisor.builder(chatMemory).build(),   // 대화 메모리
+                    new SimpleLoggerAdvisor()                               // 요청·응답 로깅
+            )
+            .build();
+}
+```
+
+- `ChatClient` 요청이 모델에 도달하기 전·후에 끼어들어 동작하는 **인터셉터(필터 체인)** 개념
+  - **before**: 요청(프롬프트)을 수정 → 히스토리 추가, 검색 결과 추가(RAG) 등
+  - **after**: 응답을 가공하거나 저장 → 대화 저장, 로깅 등
+- `defaultAdvisors()`로 등록하면 모든 요청에 공통 적용, 요청마다 `.advisors()`로 추가·파라미터 전달도 가능
+
+#### 실행 순서: 양파 구조
+
+```
+요청 → [Memory before] → [Logger before] → Chat Model
+응답 ← [Memory after]  ← [Logger after]  ← Chat Model
+```
+
+- 그림에서는 `Advisors → Prompts → Chat Model` 한 방향으로 보이지만, 실제로는 Advisor가 모델 호출을 **감싸는** 구조라 응답은 역순으로 다시 통과함
+- 순서는 `getOrder()` 값으로 결정되며, **값이 작을수록** 요청 시 먼저, 응답 시 나중에 실행
+- Logger가 Memory보다 뒤에 있어야 **히스토리가 붙은 최종 프롬프트**를 로그로 확인할 수 있음
+  - 기본값 기준 `MessageChatMemoryAdvisor`가 `SimpleLoggerAdvisor`보다 먼저 실행됨
+
+#### Chat Memory
+
+```java
+@Bean
+ChatMemory chatMemory() {
+    return MessageWindowChatMemory.builder()
+            .maxMessages(20)   // 최근 20개 메시지만 유지
+            .build();
+}
+```
+
+- LLM은 **상태가 없음(stateless)** → 이전 대화를 기억하지 못함
+- `MessageChatMemoryAdvisor`가 매 요청마다 히스토리를 프롬프트에 다시 넣어 주기 때문에 대화를 기억하는 것처럼 보임
+  - **before**: `conversationId`에 해당하는 이전 메시지를 꺼내 프롬프트에 추가
+  - **after**: 이번 질문과 모델 답변을 메모리에 저장
+- `MessageWindowChatMemory`: 최근 N개 메시지만 유지 → 대화가 길어져도 토큰 비용·컨텍스트 길이 제한
+- 기본 저장소는 `InMemoryChatMemoryRepository`(서버 메모리)
+  - 재시작 시 대화가 사라지므로, 운영 환경에서는 `JdbcChatMemoryRepository` 등 외부 저장소 사용
+
+#### Simple Logger
+
+```yaml
+logging:
+  level:
+    org.springframework.ai.chat.client.advisor: DEBUG
+```
+
+- 모델에 전달되는 **요청(프롬프트)과 응답**을 그대로 로그로 출력
+- `DEBUG` 레벨로 동작하므로 위 로깅 설정이 있어야 출력됨
+- 같은 `conversationId`로 여러 번 질문하면 로그에서 프롬프트에 히스토리가 쌓이는 과정을 확인할 수 있음
+
+### 3. Prompts
+
+```java
+// ChatClient 내부에서 최종적으로 만들어지는 Prompt의 형태
+new Prompt(List.of(
+        new SystemMessage("너는 친절한 Spring AI 도우미야"),   // 역할·규칙
+        new UserMessage("Spring AI가 뭐야?"),                 // 이전 질문 (Memory가 추가)
+        new AssistantMessage("Spring AI는 ..."),              // 이전 답변 (Memory가 추가)
+        new UserMessage("그럼 RAG는?")                         // 현재 질문
+));
+```
+
+- 모델에 전달되는 **메시지 목록 + 옵션(`ChatOptions`)**의 묶음
+- 메시지 종류
+  - `SystemMessage`: 모델의 역할·말투·규칙 지정 (`.system()`, `.defaultSystem()`)
+  - `UserMessage`: 사용자 입력 (`.user()`)
+  - `AssistantMessage`: 모델의 이전 답변
+- `.user()`로 넣은 메시지에 Advisor들이 내용을 덧붙여 최종 Prompt가 완성됨
+
+### 4. Chat Model
+
+- 실제 LLM API를 호출하는 Spring AI의 인터페이스 (`ChatModel`)
+- `OllamaChatModel`, `OpenAiChatModel` 등 구현체만 바뀌고 `ChatClient` 코드는 그대로 유지
+  - 의존성과 `application.yaml` 설정만으로 모델 교체 가능
+- `ChatClient`는 `ChatModel`을 감싼 고수준 API로, Advisors·Prompt 구성 같은 편의 기능 제공
+
+### 5. Ollama + Qwen
+
+- **Ollama**: 로컬 PC에서 LLM을 실행하는 서버 (기본 주소 `http://localhost:11434`)
+  - API 키·비용 없이 오프라인으로 실습 가능
+- **Qwen2.5-1.5B-Instruct**: Alibaba의 오픈소스 모델로, 1.5B 파라미터의 가벼운 모델
+  - `Instruct`: 대화·지시 수행에 맞게 튜닝된 버전
+  - `GGUF`: 로컬 실행용으로 경량화(양자화)된 모델 파일 형식
+- 작은 모델이라 답변 품질은 OpenAI 모델보다 낮지만, Advisor·메모리 동작 확인 같은 구조 실습에는 충분함
