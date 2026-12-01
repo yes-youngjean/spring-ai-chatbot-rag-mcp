@@ -1,6 +1,7 @@
 spring:
   application:
     name: chat
+    cli: true
   ai:
     openai:
       api-key: ${OPENAI_API_KEY}
