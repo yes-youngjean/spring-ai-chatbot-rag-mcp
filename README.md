@@ -10,6 +10,7 @@ Spring AI를 활용해 기존 Spring 서비스에 **챗봇 → RAG → MCP**를 
   - [x] `stream()`으로 스트리밍 응답 받기
   - [x] Advisors로 대화 메모리·로깅을 추가한 CLI 챗봇
   - [x] `conversationId`별 대화 메모리를 적용한 스트리밍 `ChatService`
+  - [x] `ChatService`를 재사용한 스트리밍 CLI 챗봇
 - [ ] **RAG**: 문서 기반 검색 증강 생성
 - [ ] **MCP**: Model Context Protocol 연동
 
@@ -399,3 +400,124 @@ return prepareRequest(prompt, conversationId).stream().content();
 | `conversationId` | 실행 시 `UUID`로 한 번 생성해 고정 | 호출하는 쪽에서 요청마다 전달 |
 | Advisor 등록 | `ChatClient` 빈에 직접 나열 | 등록된 `Advisor` 빈을 배열로 일괄 주입 |
 | 응답 방식 | `call()` | `stream()` |
+
+## 스트리밍 CLI 챗봇: ChatService 재사용하기
+
+앞에서 만든 `ChatService`를 터미널 챗봇에 연결해, 답변이 **한 글자씩 타이핑되듯** 출력되는 CLI 챗봇을 만든다.
+
+```java
+@Configuration
+public class CliConfig {
+
+    @ConditionalOnProperty(prefix = "spring.application", name = "cli", havingValue = "true")
+    @Bean
+    // 애플리케이션 구동이 끝난 직후 단 한 번 자동으로 실행
+    public CommandLineRunner cli(@Value("${spring.application.name}") String applicationName,
+                                 ChatService chatService) {
+        return args -> {
+            // 1. 스프링 기본 로그 끄기 (채팅에 방해되지 않도록)
+            LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+            context.getLogger("ROOT").detachAppender("CONSOLE");
+
+            System.out.println("=======================================");
+            System.out.println("🤖 [" + applicationName + "] CLI 챗봇을 시작합니다!");
+            System.out.println("   (종료하려면 'exit' 또는 'quit' 입력)");
+            System.out.println("=======================================");
+
+            try (Scanner scanner = new Scanner(System.in)) {
+                while (true) {
+                    System.out.print("\nUSER: ");
+                    String userMessage = scanner.nextLine();
+
+                    // 2. 대화 종료 조건
+                    if (userMessage.equalsIgnoreCase("exit") || userMessage.equalsIgnoreCase("quit")) {
+                        System.out.println("대화를 종료합니다. 안녕히 계세요!");
+                        break;
+                    }
+
+                    System.out.print("ASSISTANT: ");
+
+                    // 3. 스트리밍 처리: Flux를 Iterable로 바꿔 for-each로 토큰을 하나씩 출력
+                    Iterable<String> chatStream = chatService.stream(new Prompt(userMessage), "cli").toIterable();
+
+                    for (String token : chatStream) {
+                        System.out.print(token);   // 줄바꿈 없이 이어 출력 → 타이핑 효과
+                    }
+                    System.out.println();          // 답변이 끝나면 줄바꿈
+                }
+            }
+        };
+    }
+}
+```
+
+### 1. @ConditionalOnProperty: CLI 모드 켜고 끄기
+
+```yaml
+spring:
+  application:
+    name: chat
+    cli: true   # true일 때만 CLI 챗봇 실행
+```
+
+- 설정값이 `true`일 때만 `CommandLineRunner` 빈이 등록됨
+- 값이 없거나 `false`면 빈이 만들어지지 않아, 같은 프로젝트를 **웹 서버 모드**로 그대로 실행 가능
+- 코드 수정 없이 설정만으로 실행 모드를 전환할 수 있음
+  - 예: `./gradlew bootRun --args='--spring.application.cli=true'`
+
+### 2. CommandLineRunner: 구동 직후 한 번 실행
+
+- 스프링 컨텍스트가 **모두 준비된 뒤**, `SpringApplication.run()`이 끝나기 직전에 한 번 실행됨
+  - 그래서 이 안에서 `ChatService` 같은 빈을 바로 주입받아 사용할 수 있음
+- `@Value("${spring.application.name}")`: 설정 파일의 애플리케이션 이름을 주입받아 시작 문구에 출력
+
+### 3. 콘솔 로그 끄기
+
+```java
+LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+context.getLogger("ROOT").detachAppender("CONSOLE");
+```
+
+- 스프링 부트의 기본 로거(Logback)에서 **콘솔 출력(appender)**을 떼어 냄
+- 채팅 중간에 스프링 로그가 섞여 출력되는 것을 막아 대화 화면을 깔끔하게 유지
+- 콘솔 출력 자체를 끄는 것이므로 `SimpleLoggerAdvisor`의 로그도 터미널에 보이지 않음
+
+### 4. Flux.toIterable(): 스트림을 반복문으로 꺼내기
+
+```java
+Iterable<String> chatStream = chatService.stream(new Prompt(userMessage), "cli").toIterable();
+```
+
+- `Flux`는 비동기 흐름이라 그대로는 `for` 문으로 순회할 수 없음
+- `toIterable()`로 바꾸면 **토큰이 도착할 때마다 하나씩 꺼내 쓰는 블로킹 반복문**이 됨
+  - 다음 토큰이 올 때까지 기다렸다가 출력 → 생성되는 대로 한 글자씩 화면에 표시
+- `System.out.print()`(줄바꿈 없음)로 이어 붙여 출력하고, 답변이 끝나면 `println()`으로 줄바꿈
+- CLI처럼 **입력 → 출력을 순서대로 처리하는 환경**에서 쓰기 좋은 방식
+  - 웹(WebFlux) 요청 처리 스레드에서는 블로킹이 되므로 사용하지 않고, `Flux`를 그대로 반환
+
+### 5. conversationId 고정: "cli"
+
+- CLI는 사용자가 한 명이므로 `conversationId`를 `"cli"`로 고정
+- 같은 ID로 계속 요청하므로 실행 중에는 이전 대화가 이어짐
+- 메모리가 서버 메모리(`InMemory`)에 저장되므로, 애플리케이션을 재시작하면 대화가 초기화됨
+
+### 전체 흐름
+
+```
+1. spring.application.cli=true → CommandLineRunner 빈 등록
+2. 애플리케이션 구동 완료 → CLI 챗봇 시작 (콘솔 로그 끔)
+3. 사용자 입력 → chatService.stream(prompt, "cli")
+4. Advisor가 "cli" 대화 기록을 붙여 LLM 호출
+5. 응답 토큰을 toIterable()로 하나씩 받아 터미널에 출력
+6. exit / quit 입력 시 종료
+```
+
+### 처음 만든 CLI 챗봇과의 차이
+
+| 구분 | 처음 만든 CLI 챗봇 | 스트리밍 CLI 챗봇 |
+| --- | --- | --- |
+| 호출 대상 | `ChatClient` 직접 호출 | `ChatService` 재사용 |
+| 응답 방식 | `call()`: 답변 완성 후 한 번에 출력 | `stream()`: 토큰 단위로 타이핑하듯 출력 |
+| `conversationId` | 실행 시 `UUID` 생성 | `"cli"`로 고정 |
+| 실행 조건 | 항상 실행 | `spring.application.cli=true`일 때만 실행 |
+| 로그 | 콘솔에 함께 출력 | 콘솔 로그 끔 |
