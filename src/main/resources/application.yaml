@@ -1,7 +1,7 @@
 spring:
   application:
     name: chat
-    cli: true
+    cli: false
   ai:
     openai:
       api-key: ${OPENAI_API_KEY}
@@ -12,3 +12,7 @@ spring:
         pull-model-strategy: when_missing
       chat:
         model: hf.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF
+
+logging:
+  level:
+    org.springframework.ai.chat.client.advisor: DEBUG
