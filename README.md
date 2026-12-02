@@ -11,6 +11,7 @@ Spring AI를 활용해 기존 Spring 서비스에 **챗봇 → RAG → MCP**를 
   - [x] Advisors로 대화 메모리·로깅을 추가한 CLI 챗봇
   - [x] `conversationId`별 대화 메모리를 적용한 스트리밍 `ChatService`
   - [x] `ChatService`를 재사용한 스트리밍 CLI 챗봇
+  - [x] Prompt를 직접 조립해 `call`·`stream`을 제공하는 REST API (`ChatController`)
 - [ ] **RAG**: 문서 기반 검색 증강 생성
 - [ ] **MCP**: Model Context Protocol 연동
 
@@ -521,3 +522,223 @@ Iterable<String> chatStream = chatService.stream(new Prompt(userMessage), "cli")
 | `conversationId` | 실행 시 `UUID` 생성 | `"cli"`로 고정 |
 | 실행 조건 | 항상 실행 | `spring.application.cli=true`일 때만 실행 |
 | 로그 | 콘솔에 함께 출력 | 콘솔 로그 끔 |
+
+## ChatController: Prompt를 직접 조립하는 call·stream API
+
+지금까지는 `.user(userPrompt)`처럼 문자열 하나만 넘겼다면, 이번에는 **System 메시지·User 메시지·모델 옵션을 요청 바디로 받아 `Prompt`를 직접 조립**한다. 조립한 `Prompt`는 `ChatService`에 넘겨 `call()`(한 번에 응답)과 `stream()`(스트리밍 응답) 두 가지 방식으로 제공한다.
+
+```java
+@RestController
+public class ChatController {
+
+    private final ChatService chatService;
+
+    public ChatController(ChatService chatService) {
+        this.chatService = chatService;
+    }
+
+    public record PromptBody(@NotEmpty String conversationId,
+                             @NotEmpty String userPrompt,
+                             @Nullable String systemPrompt,
+                             DefaultChatOptions chatOptions) {
+    }
+
+    @PostMapping(value = "/call", produces = MediaType.APPLICATION_JSON_VALUE)
+    public ChatResponse call(@RequestBody @Valid PromptBody promptBody) {
+        Prompt prompt = createPrompt(promptBody);
+        return chatService.call(prompt, promptBody.conversationId());
+    }
+
+    @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public Flux<String> stream(@RequestBody @Valid PromptBody promptBody) {
+        Prompt prompt = createPrompt(promptBody);
+        return chatService.stream(prompt, promptBody.conversationId());
+    }
+
+    private static Prompt createPrompt(PromptBody promptBody) {
+        // 1. 메시지들을 담을 List 생성
+        List<Message> messages = new ArrayList<>();
+
+        // 2. systemPrompt가 입력으로 들어왔다면 리스트에 넣음
+        if (promptBody.systemPrompt() != null && !promptBody.systemPrompt().isBlank()) {
+            messages.add(new SystemMessage(promptBody.systemPrompt()));
+        }
+
+        // 3. userPrompt는 필수값이니 무조건 List에 넣음
+        messages.add(new UserMessage(promptBody.userPrompt()));
+
+        // 4. 리스트에 담긴 Message들로 Prompt 조립
+        Prompt.Builder promptBuilder = Prompt.builder().messages(messages);
+
+        // 5. ChatOptions가 있다면 적용
+        if (promptBody.chatOptions() != null) {
+            promptBuilder.chatOptions(promptBody.chatOptions());
+        }
+        return promptBuilder.build();
+    }
+}
+```
+
+### 1. PromptBody: 요청 바디를 record로 받기
+
+```java
+public record PromptBody(@NotEmpty String conversationId,
+                         @NotEmpty String userPrompt,
+                         @Nullable String systemPrompt,
+                         DefaultChatOptions chatOptions) {
+}
+```
+
+| 필드 | 필수 | 역할 |
+| --- | --- | --- |
+| `conversationId` | O | 어떤 대화방의 기록을 이어갈지 구분하는 키 |
+| `userPrompt` | O | 사용자 질문 → `UserMessage` |
+| `systemPrompt` | X | 모델의 역할·말투·규칙 → `SystemMessage` |
+| `chatOptions` | X | 이번 요청에만 적용할 모델 옵션 (temperature 등) |
+
+- `record`: 필드·생성자·접근자(`conversationId()`)·`equals`/`hashCode`가 자동 생성되는 **불변 데이터 클래스**
+  - 요청 DTO처럼 값만 담아 전달하는 용도에 적합
+  - 값은 필드명이 아니라 **접근자 메서드**로 꺼냄 → `promptBody.systemPrompt()`
+- 기존 `GET /ai?userPrompt=...` 방식은 쿼리 파라미터 하나만 받을 수 있었지만, `POST` + JSON 바디로 바꾸면서 **여러 값과 중첩 객체(`chatOptions`)**를 함께 받을 수 있게 됨
+
+#### Bean Validation: @NotEmpty와 @Valid
+
+- `@NotEmpty`: `null`과 빈 문자열(`""`)을 허용하지 않음
+  - 공백만 있는 문자열(`"  "`)까지 막으려면 `@NotBlank` 사용
+- 어노테이션만 붙여서는 검증이 일어나지 않고, 컨트롤러 파라미터에 **`@Valid`가 있어야 실제로 검증**됨
+  - 검증 실패 시 `MethodArgumentNotValidException`이 발생하고 `400 Bad Request`로 응답
+- `/call`, `/stream` 두 엔드포인트 모두 `@RequestBody @Valid`로 받아야 같은 규칙이 적용됨 (하나라도 빠지면 그쪽은 검증 없이 통과)
+- `@Nullable`: 검증 규칙이 아니라 "이 값은 null일 수 있다"는 **의도 표시**로, IDE·정적 분석 도구가 null 체크를 안내하는 데 사용
+
+### 2. createPrompt: 메시지 리스트로 Prompt 조립하기
+
+```java
+List<Message> messages = new ArrayList<>();
+
+if (promptBody.systemPrompt() != null && !promptBody.systemPrompt().isBlank()) {
+    messages.add(new SystemMessage(promptBody.systemPrompt()));
+}
+messages.add(new UserMessage(promptBody.userPrompt()));
+
+Prompt.Builder promptBuilder = Prompt.builder().messages(messages);
+if (promptBody.chatOptions() != null) {
+    promptBuilder.chatOptions(promptBody.chatOptions());
+}
+return promptBuilder.build();
+```
+
+- 앞의 [Prompts](#3-prompts)에서 본 것처럼, `Prompt`는 **메시지 목록 + `ChatOptions`**의 묶음
+  - 지금까지는 `ChatClient`가 내부에서 만들어 줬다면, 이번에는 컨트롤러에서 직접 만들어 `chatClient.prompt(prompt)`로 넘김
+- 메시지 순서: `SystemMessage` → `UserMessage`
+  - System 메시지는 선택값이라 **값이 있을 때만** 추가 (`null`·공백이면 생략)
+  - User 메시지는 필수값이라 항상 추가
+- `Prompt.builder()`: 선택값(`chatOptions`)이 있을 때만 설정하는 식으로 **조건부 조립**이 가능해 깔끔함
+- 이렇게 만든 `Prompt`에 Advisor가 이전 대화(`UserMessage`·`AssistantMessage`)를 덧붙여 최종 프롬프트가 완성됨
+
+#### ChatClient 체이닝 방식과 비교
+
+```java
+// 체이닝 방식: ChatClient가 내부에서 Prompt를 만들어 줌
+chatClient.prompt()
+        .system(systemPrompt)
+        .user(userPrompt)
+        .options(chatOptions)
+        .call();
+
+// 직접 조립 방식: 만들어 둔 Prompt를 그대로 전달
+chatClient.prompt(prompt).call();
+```
+
+- 결과는 같지만, 직접 조립하면 **Prompt 구성 로직과 모델 호출 로직을 분리**할 수 있음
+  - 컨트롤러: 요청 → `Prompt` 변환 담당
+  - `ChatService`: `Prompt` + `conversationId` → 메모리 적용·모델 호출 담당
+- 덕분에 `ChatService`는 웹 요청 형태를 몰라도 되고, CLI 챗봇처럼 `new Prompt(userMessage)`만 넘겨도 그대로 재사용 가능
+
+### 3. ChatOptions: 요청마다 모델 옵션 바꾸기
+
+`application.yaml`에 설정한 값은 **기본값**이고, `Prompt`에 `ChatOptions`를 넣으면 **이번 요청에만** 해당 값이 덮어써진다.
+
+| 옵션 | 의미 |
+| --- | --- |
+| `model` | 사용할 모델 이름 |
+| `temperature` | 답변의 무작위성. 낮을수록 일관되고, 높을수록 다양함 |
+| `maxTokens` | 생성할 답변의 최대 토큰 수 |
+| `topP` / `topK` | 다음 토큰 후보를 확률·개수 기준으로 제한 |
+| `frequencyPenalty` / `presencePenalty` | 같은 단어·주제 반복을 줄이는 패널티 |
+| `stopSequences` | 이 문자열이 나오면 생성을 멈춤 |
+
+- `DefaultChatOptions`: 여러 모델에서 **공통으로 쓰는 옵션**만 담은 기본 구현체
+  - OpenAI·Ollama 전용 옵션까지 쓰려면 `OpenAiChatOptions`, `OllamaOptions` 같은 전용 클래스 사용
+- JSON 바디의 `chatOptions` 객체가 `DefaultChatOptions`로 역직렬화되어 들어옴
+- 값이 없는(null) 옵션은 기본 설정을 그대로 사용
+
+### 4. ChatService.call(): prepareRequest 재사용
+
+```java
+public @Nullable ChatResponse call(Prompt prompt, String conversationId) {
+    return prepareRequest(prompt, conversationId)
+            .call()
+            .chatResponse();
+}
+
+public Flux<String> stream(Prompt prompt, String conversationId) {
+    return prepareRequest(prompt, conversationId)
+            .stream()
+            .content();
+}
+```
+
+- 앞에서 `prepareRequest`를 분리해 둔 덕분에, `call()` 버전도 **메모리 설정(`conversationId` 전달)을 그대로 재사용**
+  - 두 메서드의 차이는 마지막 응답 방식(`.call().chatResponse()` vs `.stream().content()`)뿐
+- `call()`은 메타데이터(모델명, 토큰 사용량)까지 필요한 경우를 위해 `ChatResponse`를 반환
+- `@Nullable`: 모델 응답이 없으면 `null`이 될 수 있어 호출하는 쪽에서 null 처리를 고려해야 함
+
+### 5. /call vs /stream
+
+| 구분 | `POST /call` | `POST /stream` |
+| --- | --- | --- |
+| 서비스 메서드 | `chatService.call()` | `chatService.stream()` |
+| 반환 타입 | `ChatResponse` | `Flux<String>` |
+| `produces` | `APPLICATION_JSON_VALUE` | `TEXT_EVENT_STREAM_VALUE` (SSE) |
+| 응답 시점 | 답변이 완성된 뒤 한 번에 | 생성되는 대로 토큰 단위로 |
+| 메타데이터 | 포함 (모델명, 토큰 사용량 등) | 미포함 (텍스트 조각만) |
+| 쓰임새 | 결과를 가공·저장하는 작업, 토큰 사용량 확인 | 채팅 화면 |
+
+- 두 엔드포인트 모두 **같은 요청 바디(`PromptBody`)와 같은 `createPrompt()`**를 사용하므로, 응답 방식만 골라서 호출하면 됨
+- 같은 `conversationId`를 쓰면 `/call`과 `/stream`을 번갈아 호출해도 **하나의 대화로 이어짐** (메모리는 `ChatService`의 Advisor가 관리)
+
+### 요청 예시
+
+```bash
+# 한 번에 응답 받기 (ChatResponse JSON)
+curl -X POST http://localhost:8080/call \
+  -H "Content-Type: application/json" \
+  -d '{
+        "conversationId": "user-1",
+        "userPrompt": "내 이름은 영진이야",
+        "systemPrompt": "너는 친절한 Spring AI 도우미야. 한국어로 짧게 답해.",
+        "chatOptions": { "temperature": 0.3, "maxTokens": 200 }
+      }'
+
+# 스트리밍으로 응답 받기 (-N: 버퍼링 없이 도착하는 대로 출력)
+curl -N -X POST http://localhost:8080/stream \
+  -H "Content-Type: application/json" \
+  -d '{ "conversationId": "user-1", "userPrompt": "내 이름이 뭐야?" }'
+```
+
+- 두 번째 요청에는 이름 정보가 없지만, 같은 `conversationId`(`user-1`)라서 메모리에서 이전 대화를 꺼내 **"영진"이라고 답할 수 있음**
+- `conversationId`를 `user-2`로 바꾸면 이전 대화가 없는 새 대화로 취급됨
+- 스트리밍 응답은 SSE 형식이라 조각마다 `data:` 줄로 도착함
+
+### 전체 흐름
+
+```
+1. 클라이언트 → POST /call 또는 /stream (JSON 바디)
+2. @Valid로 PromptBody 검증 (conversationId, userPrompt 필수)
+3. createPrompt(): [SystemMessage?] + UserMessage + ChatOptions? → Prompt
+4. ChatService.call() / stream() → prepareRequest()에서 conversationId를 Advisor에 전달
+5. Advisor(before): 해당 대화의 이전 메시지를 Prompt에 추가
+6. LLM 호출 (ChatOptions가 있으면 이번 요청에만 적용)
+7. Advisor(after): 이번 질문과 답변을 메모리에 저장
+8. /call → ChatResponse(JSON) 반환 / /stream → Flux<String>(SSE) 반환
+```
